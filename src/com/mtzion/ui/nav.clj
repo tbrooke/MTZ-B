@@ -90,8 +90,9 @@
     :submenu [{:label "What's On"   :path "/events"}
               {:label "Activities"  :path "/activities"}]}
    {:label "News"       :slug "news"       :path "/news"       :has-children? true  :scroll? true
-    :submenu [{:label "Newsletter"    :path "/news"}
-              {:label "Announcements" :path "/news"}]}
+    :submenu [{:label "Newsletter"          :path "/news/newsletter"}
+              {:label "Announcements"       :path "/news"}
+              {:label "Pastor Jim Reflects" :path "/news/reflections"}]}
    ;; Built from model.outreach, so adding a partner there puts it in the menu
    ;; without editing this list - the same vector the home tiles and the
    ;; /outreach page read.

@@ -12,10 +12,12 @@
             [clojure.string :as str]
             [com.mtzion.lib.cloudflare :as cf]
             [com.mtzion.lib.middleware :refer [wrap-signed-in]]
+            [com.mtzion.lib.r2 :as r2]
             [com.mtzion.lib.ui :as ui]
             [com.mtzion.model.media :as media]
             [com.mtzion.model.normalize :as normalize]
             [com.mtzion.ui.console :as con]
+            [com.biffweb.sqlite :as biff.sqlite]
             [lambdaisland.hiccup :as hiccup]))
 
 (defn- date-str [epoch] (normalize/epoch->date-str epoch))
@@ -37,6 +39,135 @@
    :q        (get query-params "q")})
 
 ;; ---------------------------------------------------------------------------
+;; PDFs — kept in R2 and the `file` table, not in Cloudflare Images
+;; ---------------------------------------------------------------------------
+
+(def document-types
+  [["newsletter" "Newsletter"]
+   ["bulletin"   "Sunday Bulletin"]
+   ["slides"     "Presentation Slides"]
+   ["other"      "Other"]])
+
+(def ^:private upload-kinds
+  "One selector for both sorts of upload. A PDF's choice is prefixed so it can
+  be told apart from an image kind."
+  (into (vec media/categories)
+        (for [[v label] document-types] [(str "pdf:" v) (str "PDF — " label)])))
+
+(defn- exec [ctx honey]
+  (normalize/snake-keys-all (biff.sqlite/execute ctx honey)))
+
+(defn- documents [ctx]
+  (exec ctx {:select   :*
+             :from     :file
+             :order-by [[[:coalesce :file_date :uploaded_at] :desc]]}))
+
+(defn- document [ctx id]
+  (first (exec ctx {:select :* :from :file :where [:= :id id]})))
+
+(defn- pdf? [{:keys [filename content-type]}]
+  (or (= "application/pdf" content-type)
+      (str/ends-with? (str/lower-case (or filename "")) ".pdf")))
+
+(defn- upload-document! [ctx {:keys [filename tempfile size]} {:keys [label category file-date]}]
+  (let [id       (str (random-uuid))
+        original (str/replace (or filename "file.pdf") #"[^A-Za-z0-9._-]" "_")
+        key      (str "files/" id "-" original)]
+    ;; R2 first: if it refuses, no row points at a file that isn't there.
+    (with-open [in (java.io.FileInputStream. tempfile)]
+      (r2/put! ctx key "application/pdf" in size))
+    (exec ctx {:insert-into :file
+               :values [{:id          id
+                         :filename    original
+                         :label       (or label original)
+                         :category    category
+                         :url         (r2/public-url ctx key)
+                         :size_bytes  size
+                         :file_date   file-date
+                         :uploaded_at (normalize/now-epoch)}]})))
+
+(defn- document-rail [ctx selected-id]
+  (let [docs  (documents ctx)
+        types (into {} document-types)]
+    [:aside {:class "con-list"}
+     [:div {:class "con-list-head"}
+      [:h1 {:class "con-list-title"} "Media"]
+      [:a {:href "/console/media/upload" :class "con-btn con-btn--primary"} "+ Upload"]]
+     [:div {:class "con-chips"}
+      [:a {:href "/console/media" :class "con-chip"} "All"]
+      (for [[v label] media/categories]
+        [:a {:href (str "/console/media?category=" v) :class "con-chip"} label])
+      [:a {:href "/console/media?category=pdf" :class "con-chip is-active"} "PDF"]]
+     [:div {:class "con-rows"}
+      (for [d docs]
+        [:a {:href  (str "/console/media/doc/" (:id d))
+             :class (str "con-row" (when (= (:id d) selected-id) " is-selected"))}
+         [:span {:class "con-row-main"}
+          [:span {:class "con-row-title"} (:label d)]
+          [:span {:class "con-row-meta"}
+           (str (get types (:category d) "Other")
+                (when-let [on (date-str (:file_date d))] (str " · " on)))]]])]]))
+
+(defn- document-detail [ctx d]
+  [:section {:class "con-editor"}
+   [:form {:method "post" :action (str "/console/media/doc/" (:id d)) :class "con-form"}
+    (ui/anti-forgery-field)
+    [:div {:class "con-editor-bar"}
+     [:span {:class "con-kind"} "PDF"]
+     [:div {:class "con-editor-bar-right"}
+      [:a {:href (:url d) :target "_blank" :rel "noopener" :class "con-btn con-btn--quiet"} "Open"]
+      [:button {:type "submit" :class "con-btn con-btn--primary"} "Save"]
+      [:button {:type "submit" :class "con-btn con-btn--danger"
+                :formaction (str "/console/media/doc/" (:id d) "/delete")
+                :formnovalidate "true"
+                :onclick "return confirm('Delete this PDF? It comes off the website and cannot be undone.')"}
+       "Delete"]]]
+    [:div {:class "con-details-grid con-details-grid--open"}
+     (con/field {:label "Label" :hint "The name visitors see"}
+                (con/text-input {:name "label" :value (:label d)}))
+     (con/field {:label "Type"}
+                (con/select-input {:name "category"} document-types (:category d)))
+     (con/field {:label "Date" :hint "The issue or Sunday it is for"}
+                [:input {:type "date" :name "file_date" :class "con-input"
+                         :value (or (date-str (:file_date d)) "")}])]]
+   [:iframe {:src (:url d) :title (:label d)
+             :style "width:100%; height:70vh; border:1px solid #ccc; margin-top:16px;"}]])
+
+(defn- render-documents [ctx selected]
+  (con/page "Media" (con/nav ctx :media)
+            [:div {:class "con-pane"}
+             (document-rail ctx (:id selected))
+             [:div {:class "con-media"}
+              (if selected
+                (document-detail ctx selected)
+                (con/empty-state
+                 "Pick a PDF"
+                 [:p "Newsletters, bulletins and slides."]
+                 [:a {:href "/console/media/upload" :class "con-btn con-btn--primary"} "+ Upload"]))]]))
+
+(defn document-page [{:keys [path-params] :as ctx}]
+  (if-let [d (document ctx (:id path-params))]
+    (render-documents ctx d)
+    {:status 404 :body "No such file"}))
+
+(defn save-document [{:keys [params path-params] :as ctx}]
+  (let [id (:id path-params)]
+    (when-let [d (document ctx id)]
+      (exec ctx {:update :file
+                 :set    {:label     (or (not-empty (str/trim (or (:label params) ""))) (:filename d))
+                          :category  (or (not-empty (:category params)) "other")
+                          :file_date (normalize/local-date->epoch (:file_date params))}
+                 :where  [:= :id id]}))
+    {:status 303 :headers {"location" (str "/console/media/doc/" id)}}))
+
+(defn delete-document [{:keys [path-params] :as ctx}]
+  (when-let [d (document ctx (:id path-params))]
+    (when-let [key (r2/key-from-url ctx (:url d))]
+      (r2/delete! ctx key))
+    (exec ctx {:delete-from :file :where [:= :id (:id d)]}))
+  {:status 303 :headers {"location" "/console/media?category=pdf"}})
+
+;; ---------------------------------------------------------------------------
 ;; Left rail — albums
 ;; ---------------------------------------------------------------------------
 
@@ -54,7 +185,8 @@
            :class (str "con-chip" (when-not (seq category) " is-active"))} "All"]
       (for [[v label] media/categories]
         [:a {:href (str "/console/media" (qs (assoc f :category v)))
-             :class (str "con-chip" (when (= v category) " is-active"))} label])]
+             :class (str "con-chip" (when (= v category) " is-active"))} label])
+      [:a {:href "/console/media?category=pdf" :class "con-chip"} "PDF"]]
 
      [:form {:method "get" :action "/console/media" :class "con-search"}
       (when (= :none album)  [:input {:type "hidden" :name "album" :value "none"}])
@@ -162,7 +294,7 @@
                    (for [i imgs] (tile ctx i selected f))])]
                right])))
 
-(defn media [{:keys [path-params] :as ctx}]
+(defn- image-pane [{:keys [path-params] :as ctx}]
   (let [f   (filters-of ctx)
         id  (:id path-params)
         img (when id (media/get-one ctx id))]
@@ -176,6 +308,11 @@
                  [:p "Or upload a batch — one album, one date, as many files as you like."]
                  [:a {:href "/console/media/upload" :class "con-btn con-btn--primary"} "+ Upload"]))))))
 
+(defn media [{:keys [query-params path-params] :as ctx}]
+  (if (and (= "pdf" (get query-params "category")) (not (:id path-params)))
+    (render-documents ctx nil)
+    (image-pane ctx)))
+
 ;; ---------------------------------------------------------------------------
 ;; Upload
 ;; ---------------------------------------------------------------------------
@@ -184,11 +321,11 @@
   (con/page "Upload" (con/nav ctx :media)
             [:div {:class "con-single"}
              [:div {:class "con-list-head con-list-head--page"}
-              [:h1 {:class "con-list-title"} "Upload images"]
+              [:h1 {:class "con-list-title"} "Upload"]
               [:a {:href "/console/media" :class "con-btn con-btn--quiet"} "Back to Media"]]
              [:p {:class "con-hint con-hint--block"}
-              "Everything in one go gets the same album, kind and date — so a set of
-               photos from one event stays together. You can change any of it afterwards."]
+              "Pictures or PDFs. Everything in one go gets the same type and date.
+               You can change any of it afterwards."]
              [:form {:method "post" :action "/console/media/upload"
                      :class "con-form" :enctype "multipart/form-data"}
               (ui/anti-forgery-field)
@@ -196,15 +333,17 @@
                [:div {:class "con-field con-field--wide"}
                 [:label {:class "con-label"} "Files"]
                 [:input {:type "file" :name "files" :multiple "true" :required "true"
-                         :accept "image/*" :class "con-input con-file"}]
+                         :accept "image/*,.pdf,application/pdf" :class "con-input con-file"}]
                 [:span {:class "con-hint"} "Pick as many as you like."]]
-               (con/field {:label "Album" :hint "Leave blank to file them later"}
+               (con/field {:label "Type" :hint "Choose a PDF type for newsletters and bulletins"}
+                          (con/select-input {:name "category"} upload-kinds "photo"))
+               (con/field {:label "Date" :hint "When a photo was taken, or the issue a PDF is for"}
+                          [:input {:type "date" :name "taken_on" :class "con-input"}])
+               (con/field {:label "Label" :hint "PDFs only — e.g. December 2026 Newsletter"}
+                          (con/text-input {:name "label"}))
+               (con/field {:label "Album" :hint "Pictures only — leave blank to file them later"}
                           (con/text-input {:name "album" :list "con-album-list"
-                                           :placeholder "vbs-2026"}))
-               (con/field {:label "Kind"}
-                          (con/select-input {:name "category"} media/categories "photo"))
-               (con/field {:label "Date taken"}
-                          [:input {:type "date" :name "taken_on" :class "con-input"}])]
+                                           :placeholder "vbs-2026"}))]
               [:datalist {:id "con-album-list"}
                (for [{a :album} (media/albums ctx)] [:option {:value a}])]
               [:div {:class "con-editor-bar-right" :style "margin-top:18px;"}
@@ -219,10 +358,19 @@
 
 (defn upload [{:keys [params] :as ctx}]
   (let [album    (not-empty (str/trim (or (:album params) "")))
-        category (or (not-empty (:category params)) "photo")
+        chosen   (or (not-empty (:category params)) "photo")
+        doc-type (when (str/starts-with? chosen "pdf:") (subs chosen 4))
+        category (if doc-type "photo" chosen)
+        label*   (not-empty (str/trim (or (:label params) "")))
         taken    (normalize/local-date->epoch (:taken_on params))
-        files    (remove #(nil? (:tempfile %)) (uploaded-files params))]
-    (doseq [file files]
+        files    (remove #(nil? (:tempfile %)) (uploaded-files params))
+        ;; The file decides where it goes; the selector only says what it is.
+        {pdfs true images false} (group-by (comp boolean pdf?) files)]
+    (doseq [file pdfs]
+      (upload-document! ctx file {:label     label*
+                                  :category  (or doc-type "other")
+                                  :file-date taken}))
+    (doseq [file images]
       (let [label  (or (not-empty (:filename file)) "")
             meta   (cond-> {:category category}
                      (seq label) (assoc :label label)
@@ -232,8 +380,10 @@
         (when-let [id (:id result)]
           (media/record! ctx {:id id :label label :album album :category category
                               :taken_on taken}))))
-    {:status 303 :headers {"location" (str "/console/media"
-                                           (when album (str "?album=" album)))}}))
+    {:status 303 :headers {"location" (cond
+                                        (seq pdfs) "/console/media?category=pdf"
+                                        album      (str "/console/media?album=" album)
+                                        :else      "/console/media")}}))
 
 ;; ---------------------------------------------------------------------------
 ;; Writes
@@ -328,5 +478,7 @@
      ["/sync" {:post sync-now :name ::sync :conflicting true}]
      ["/pick" {:get pick :name ::pick :conflicting true}]
      ["/pick/upload" {:post pick-upload :name ::pick-upload :conflicting true}]
+     ["/doc/:id" {:get document-page :post save-document :name ::document :conflicting true}]
+     ["/doc/:id/delete" {:post delete-document :name ::delete-document :conflicting true}]
      ["/:id" {:get media :post save :name ::one :conflicting true}]
-     ["/:id/delete" {:post delete :name ::delete}]]]})
+     ["/:id/delete" {:post delete :name ::delete :conflicting true}]]]})

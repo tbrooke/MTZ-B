@@ -18,6 +18,10 @@
   (when (seq image-id)
     (str "https://imagedelivery.net/" (:cf/images-hash ctx) "/" image-id "/public")))
 
+(defn- reflection? [p] (= "reflection" (:category p)))
+
+(defn- post-label [p] (if (reflection? p) "Reflection" "News"))
+
 (defn- post-card [ctx p]
   [:article {:class "mtz-card"}
    ;; No image, no box. A grey "image · 800×500" placeholder reads as an
@@ -27,7 +31,7 @@
             :alt   (:title p)
             :style "width: 100%; aspect-ratio: 16/10; object-fit: cover;"}])
    [:div {:class "mtz-card-body"}
-    [:p {:class "mtz-card-meta"} (str "News · " (or (format-month-year (:published_at p)) ""))]
+    [:p {:class "mtz-card-meta"} (str (post-label p) " · " (or (format-month-year (:published_at p)) ""))]
     [:h3 {:class "mtz-h3" :style "font-size: 22px; margin-bottom: 10px;"} (:title p)]
     (when (seq (:excerpt p))
       [:p {:style "color: var(--mtz-ink-soft); font-size: 15px; margin: 0;"} (:excerpt p)])
@@ -85,7 +89,7 @@
          "in print at the church office."]
         [:div {:class "mtz-row" :style "gap: 12px; margin-top: 24px; flex-wrap: wrap;"}
          [:a {:class "mtz-btn mtz-btn--primary" :href "/contact"} "Subscribe by Email"]
-         [:a {:class "mtz-btn mtz-btn--ghost"   :href "/contact"} "Past Issues"]]]
+         [:a {:class "mtz-btn mtz-btn--ghost"   :href "/news/newsletter"} "Read the Newsletter"]]]
        [:div {:class "mtz-img" :style "aspect-ratio: 4/3; min-height: 0;"}
         [:span {:class "mtz-img-label"} "newsletter · May 2026"]]]]
 
@@ -103,6 +107,78 @@
   (base/page ctx "News — Mount Zion UCC" (page-content ctx)))
 
 ;; ---------------------------------------------------------------------------
+;; /news/newsletter — the current issue, readable on the page, and past ones
+;; ---------------------------------------------------------------------------
+
+(defn- newsletters
+  "Files uploaded with the Newsletter category, newest issue first. The date on
+  the upload form is optional, so an undated file sorts by when it was uploaded."
+  [ctx]
+  (norm/snake-keys-all
+   (biff.sqlite/execute ctx {:select   :*
+                             :from     :file
+                             :where    [:= :category "newsletter"]
+                             :order-by [[[:coalesce :file_date :uploaded_at] :desc]]})))
+
+(defn- newsletter-content [ctx]
+  (let [[current & past] (newsletters ctx)]
+    (list
+     [:section {:class "mtz-section"}
+      [:p {:class "mtz-kicker"} "Monthly Newsletter"]
+      [:h1 {:class "mtz-h1" :style "max-width: 760px;"} "Newsletter"]
+      [:hr {:class "mtz-rule"}]]
+     [:section {:class "mtz-section--cream"}
+      [:div {:class "mtz-section-inner"}
+       (if current
+         (list
+          [:h2 {:class "mtz-h2" :style "margin-bottom: 16px;"} (:label current)]
+          [:p [:a {:class "mtz-btn mtz-btn--primary" :href (:url current)
+                   :target "_blank" :rel "noopener"}
+               "Open or download the PDF"]]
+          [:iframe {:src   (:url current)
+                    :title (:label current)
+                    :style "width: 100%; height: 80vh; min-height: 480px; border: 1px solid #ccc; background: #fff;"}])
+         [:p {:class "mtz-lede"} "No newsletter has been posted yet."])]]
+     (when (seq past)
+       [:section {:class "mtz-section"}
+        [:h2 {:class "mtz-h2" :style "margin-bottom: 20px;"} "Past Issues"]
+        [:ul
+         (for [f past]
+           [:li {:style "margin-bottom: 10px;"}
+            [:a {:class "mtz-arrow-link" :href (:url f) :target "_blank" :rel "noopener"}
+             (:label f)]])]]))))
+
+(defn newsletter [ctx]
+  (base/page ctx "Newsletter — Mount Zion UCC" (newsletter-content ctx)))
+
+;; ---------------------------------------------------------------------------
+;; /news/reflections — Pastor Jim Reflects
+;; ---------------------------------------------------------------------------
+
+(defn- reflections-content [ctx]
+  (let [posts (norm/snake-keys-all
+               (biff.sqlite/execute ctx {:select   :*
+                                         :from     :post
+                                         :where    [:and
+                                                    [:= :status "published"]
+                                                    [:= :category "reflection"]]
+                                         :order-by [[:published_at :desc]]}))]
+    (list
+     [:section {:class "mtz-section"}
+      [:p {:class "mtz-kicker"} "From the Pastor"]
+      [:h1 {:class "mtz-h1" :style "max-width: 760px;"} "Pastor Jim Reflects"]
+      [:hr {:class "mtz-rule"}]]
+     [:section {:class "mtz-section--cream"}
+      [:div {:class "mtz-section-inner"}
+       (if (seq posts)
+         [:div {:class "mtz-grid mtz-grid--3"}
+          (map #(post-card ctx %) posts)]
+         [:p {:class "mtz-lede"} "No reflections have been posted yet."])]])))
+
+(defn reflections [ctx]
+  (base/page ctx "Pastor Jim Reflects — Mount Zion UCC" (reflections-content ctx)))
+
+;; ---------------------------------------------------------------------------
 ;; /news/:slug — a single post
 ;; ---------------------------------------------------------------------------
 
@@ -110,7 +186,7 @@
   (list
    [:section {:class "mtz-section"}
     [:p {:class "mtz-kicker"}
-     (str "News · " (or (format-month-year (:published_at p)) ""))]
+     (str (post-label p) " · " (or (format-month-year (:published_at p)) ""))]
     [:h1 {:class "mtz-h1" :style "max-width: 760px;"} (:title p)]
     ;; The byline is free text, deliberately not tied to a login: Pastor Jim gets
     ;; the credit whether or not he ever signs in to write it himself.
@@ -122,8 +198,10 @@
    [:section {:class "mtz-section"}
     [:div {:class "mtz-prose" :style "max-width: 760px;"}
      [::hiccup/unsafe-html (:body p)]]
-    [:a {:class "mtz-arrow-link" :href "/news" :style "margin-top: 32px; display: inline-flex;"}
-     "← All news"]]))
+    [:a {:class "mtz-arrow-link"
+         :href  (if (reflection? p) "/news/reflections" "/news")
+         :style "margin-top: 32px; display: inline-flex;"}
+     (if (reflection? p) "← All reflections" "← All news")]]))
 
 (defn post-detail
   "A post is readable only once it has a published_at date — that is what draft
@@ -150,4 +228,6 @@
     ;; Must be a real route: /news/<slug> is two segments with "news" in
     ;; model.nav/top-level-slugs, so without this the CMS 404-fallback would
     ;; look the slug up in the page table and always miss.
-    ["/news/:slug" {:get post-detail :name ::post-detail}]]})
+    ["/news/newsletter" {:get newsletter :name ::newsletter :conflicting true}]
+    ["/news/reflections" {:get reflections :name ::reflections :conflicting true}]
+    ["/news/:slug" {:get post-detail :name ::post-detail :conflicting true}]]})

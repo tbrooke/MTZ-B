@@ -541,20 +541,32 @@ reads it any more — it is a leftover of the pre-R2 disk implementation.
 
 ## Deployment
 
-Single Biff uberjar + systemd + nginx on VPS. No Docker needed.
-Set `BASE_URL=https://mtzcg.com` in `config.prod.env` (gitignored — contains secrets).
+Docker Compose behind the host nginx, on the server `trust`, from
+`/home/tmb/MTZ-B`. This checkout is the live one.
 
-Target deployment workflow: push to GitHub → pull on server → restart systemd service.
-The `storage/` directory (SQLite DB + uploads) lives outside the repo and persists across deploys.
+- Container `mtz-b`, published on `127.0.0.1:3100` only.
+- nginx: `mtzcg.com` → upstream `mtz_site` (`/etc/nginx/conf.d/mtz-upstream.conf`)
+  → port 3100. `mtzionchinagrove.com` redirects to `mtzcg.com`.
+- Live data: `storage/` (SQLite) and `content-inbox/`, both bind-mounted.
+- Secrets: `config.env` (gitignored). `BASE_URL` and `SECURE` are set in
+  `docker-compose.yml`.
 
-Config vars needed in `config.prod.env`:
-```
-BASE_URL=https://mtzcg.com
-SECURE=true
-COOKIE_SECRET=<random 32+ char string>
-CLOUDFLARE_ACCOUNT_ID=...
-CLOUDFLARE_IMAGES_TOKEN=...
-CLOUDFLARE_IMAGES_HASH=gNdSe_N39XhCrHxk2h53Cw
-UPLOAD_DIR=/home/app/storage/uploads
-SQLITE_DB_PATH=/home/app/storage/sqlite/main.db
-```
+Deploy: commit, `make push`, then `make deploy` (the server pulls, rebuilds the
+image, restarts and health-checks).
+
+The old systemd unit `mtzion.service` and `make deploy-systemd-legacy` are not
+how the site runs. The upstream file's comments about a fallback build on port
+3000, and `make rollback`, are out of date: nothing serves that port.
+
+## MCP endpoint (`/mcp`)
+
+`src/com/mtzion/app/mcp.clj` serves `https://mtzcg.com/mcp` (streamable HTTP,
+POST only). Auth is `MCP_TOKEN` from `config.env`, as a Bearer header or `?key=`.
+With no token set it answers 503.
+
+| Tool | Effect |
+|---|---|
+| `contract`, `current_calendar`, `current_posts` | read |
+| `plan_changes` | dry run, writes nothing |
+| `stage_changes` | puts items in `/console/inbox` for review |
+| `archive_item` | takes a row off the site immediately (restorable) |
